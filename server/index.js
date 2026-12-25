@@ -36914,13 +36914,14 @@ var TokenStore = class _TokenStore {
 
 // src/shopeeClient.ts
 var ShopeeApiError = class extends Error {
-  constructor(code, detail, requestId, httpStatus, path) {
+  constructor(code, detail, requestId, httpStatus, path, response) {
     super(`Shopee ${path} failed: ${code}${detail ? ` - ${detail}` : ""}${requestId ? ` (request_id ${requestId})` : ""}`);
     this.code = code;
     this.detail = detail;
     this.requestId = requestId;
     this.httpStatus = httpStatus;
     this.path = path;
+    this.response = response;
     this.name = "ShopeeApiError";
   }
   code;
@@ -36928,6 +36929,7 @@ var ShopeeApiError = class extends Error {
   requestId;
   httpStatus;
   path;
+  response;
 };
 var REFRESH_MARGIN_MS = 5 * 60 * 1e3;
 var ShopeeClient = class {
@@ -37107,7 +37109,8 @@ var ShopeeClient = class {
           json2.message ?? "",
           json2.request_id,
           res.status,
-          opts.path
+          opts.path,
+          json2.response
         );
       }
       return json2;
@@ -38764,8 +38767,16 @@ function registerImportTools({ server, client, plans, cfg }) {
           );
         return trees.get(c);
       };
+      const limitErrors = /* @__PURE__ */ new Map();
       const limitsOf = (c) => {
-        if (!limits.has(c)) limits.set(c, itemLimits(client, shopId, c).catch(() => ({})));
+        if (!limits.has(c))
+          limits.set(
+            c,
+            itemLimits(client, shopId, c).catch((err) => {
+              limitErrors.set(c, errText(err));
+              return {};
+            })
+          );
         return limits.get(c);
       };
       const brandsOf = (c) => {
@@ -38923,7 +38934,12 @@ function registerImportTools({ server, client, plans, cfg }) {
           ...d.warnings.length ? { warnings: d.warnings } : {}
         })),
         problems: problems.slice(0, 50).map((d) => ({ rows: rowsLabel(d.rows), product: d.name, errors: d.errors })),
-        warnings: ready.flatMap((d) => d.warnings.map((w) => `${d.name}: ${w}`)).slice(0, 30)
+        warnings: [
+          ...[...limitErrors].map(
+            ([c, e]) => `Couldn't read Shopee's rules for category ${c} (${e}), so name length, price, image count and package size limits were not checked.`
+          ),
+          ...ready.flatMap((d) => d.warnings.map((w) => `${d.name}: ${w}`))
+        ].slice(0, 30)
       };
       if (ready.length === 0) return { nothing_to_create: true, ...preview };
       const execute = async () => {
@@ -39670,6 +39686,9 @@ function chooseShipping(sp, pref) {
   }
   return { method, params: { non_integrated: pref.tracking_number ? { tracking_number: pref.tracking_number } : {} }, when: "seller-arranged shipping" };
 }
+function shipOrderBody(j) {
+  return { order_sn: j.order_sn, ...j.split && j.package_number ? { package_number: j.package_number } : {}, ...j.params };
+}
 function registerOrderTools({ server, client, plans, cfg }) {
   const range2 = (from, to, days = 7) => {
     const end = to === void 0 ? Math.floor(Date.now() / 1e3) : toUnix(to);
@@ -39763,6 +39782,7 @@ function registerOrderTools({ server, client, plans, cfg }) {
         const ready = details.filter((o) => o.order_status === "READY_TO_SHIP");
         const jobs = (await mapLimit(ready, 4, async (o) => {
           const packages = (o.package_list ?? []).map((p) => p.package_number).filter(Boolean);
+          const split = packages.length > 1;
           return mapLimit(packages.length ? packages : [void 0], 2, async (pkg) => {
             try {
               const res = await client.call({
@@ -39780,9 +39800,9 @@ function registerOrderTools({ server, client, plans, cfg }) {
                 sender_name: a.sender_name,
                 tracking_number: a.tracking_numbers?.[o.order_sn]
               });
-              return { order_sn: o.order_sn, package_number: pkg, carrier: o.shipping_carrier, choice };
+              return { order_sn: o.order_sn, package_number: pkg, split, carrier: o.shipping_carrier, choice };
             } catch (err) {
-              return { order_sn: o.order_sn, package_number: pkg, carrier: o.shipping_carrier, choice: { problem: errText(err) } };
+              return { order_sn: o.order_sn, package_number: pkg, split, carrier: o.shipping_carrier, choice: { problem: errText(err) } };
             }
           });
         })).flat();
@@ -39817,7 +39837,7 @@ function registerOrderTools({ server, client, plans, cfg }) {
                     path: "/api/v2/logistics/ship_order",
                     level: "shop",
                     shopId,
-                    body: { order_sn: j.order_sn, ...j.package_number ? { package_number: j.package_number } : {}, ...j.choice.params }
+                    body: shipOrderBody({ ...j, params: j.choice.params })
                   });
                   shipped.push({ order_sn: j.order_sn, package_number: j.package_number });
                 } catch (err) {
@@ -39843,7 +39863,7 @@ function registerOrderTools({ server, client, plans, cfg }) {
                 failed: failures.length,
                 results: shipped,
                 failures,
-                next_step: "Get the airway bills with shopee_shipping_labels (orders are now PROCESSED)."
+                next_step: shipped.length ? "Get the airway bills with shopee_shipping_labels, passing these order_sns. Shopee can take a few minutes to issue tracking numbers and move orders to PROCESSED; if a label can't be printed yet, try again later." : "Nothing was shipped; see failures."
               };
             }
           })
@@ -39900,6 +39920,7 @@ async function viaJobs(client, shopId, docs, namer) {
   for (const g of groupDocs(docs)) {
     for (const part of chunk(g.docs, 600)) {
       let jobId;
+      const refused = /* @__PURE__ */ new Set();
       try {
         const res = await client.call({
           method: "POST",
@@ -39910,14 +39931,15 @@ async function viaJobs(client, shopId, docs, namer) {
         });
         jobId = String(res.response?.job_id ?? "");
         for (const f of res.response?.fail_list ?? []) {
-          const d = part.find((x) => x.package_number === f.id) ?? { order_sn: String(f.id) };
-          failures.push({ order_sn: d.order_sn, step: "create job", error: `${f.fail_error ?? ""} ${f.fail_message ?? ""}`.trim() });
+          const d = part.find((x) => x.package_number === f.id);
+          if (d) refused.add(d);
+          failures.push({ order_sn: d?.order_sn ?? String(f.id), step: "create job", error: `${f.fail_error ?? ""} ${f.fail_message ?? ""}`.trim() });
         }
         if (!jobId) throw new Error(`No job_id returned: ${JSON.stringify(res.response)}`);
         anyAccepted = true;
       } catch (err) {
         if (!anyAccepted && err instanceof ShopeeApiError) throw err;
-        for (const d of part) failures.push({ order_sn: d.order_sn, step: "create job", error: errText(err) });
+        for (const d of part) if (!refused.has(d)) failures.push({ order_sn: d.order_sn, step: "create job", error: errText(err) });
         continue;
       }
       const failedIds = new Set(failures.map((f) => f.order_sn));
@@ -39960,6 +39982,7 @@ async function viaLegacy(client, shopId, docs, namer) {
     }
   });
   const created = [];
+  const reasons = (response) => new Map((response?.result_list ?? []).filter((x) => x.fail_error).map((x) => [x.order_sn, `${x.fail_error}: ${x.fail_message}`]));
   for (const part of chunk(docs, 50)) {
     try {
       const r = await client.call({
@@ -39969,13 +39992,14 @@ async function viaLegacy(client, shopId, docs, namer) {
         shopId,
         body: { order_list: part.map((d) => ({ ...orderRef(d), ...d.tracking_number ? { tracking_number: d.tracking_number } : {}, shipping_document_type: d.type })) }
       });
-      const failed = new Map((r.response?.result_list ?? []).filter((x) => x.fail_error).map((x) => [x.order_sn, `${x.fail_error}: ${x.fail_message}`]));
+      const failed = reasons(r.response);
       for (const d of part) {
         if (failed.has(d.order_sn)) failures.push({ order_sn: d.order_sn, step: "create", error: failed.get(d.order_sn) });
         else created.push(d);
       }
     } catch (err) {
-      for (const d of part) failures.push({ order_sn: d.order_sn, step: "create", error: errText(err) });
+      const failed = reasons(err instanceof ShopeeApiError ? err.response : void 0);
+      for (const d of part) failures.push({ order_sn: d.order_sn, step: "create", error: failed.get(d.order_sn) ?? errText(err) });
     }
   }
   const ready = [];
@@ -40854,7 +40878,7 @@ function registerTools(server, client) {
 }
 
 // src/index.ts
-var VERSION = "0.3.2";
+var VERSION = "0.3.3";
 async function main() {
   const cfg = loadConfig();
   const client = new ShopeeClient(cfg);

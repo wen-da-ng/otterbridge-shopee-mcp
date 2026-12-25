@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.3 — 2026-12-26
+
+### Fixed
+
+- **Shipping single-package orders.** `shopee_ship_orders` sent a package number for every
+  order, which Shopee refuses unless the order is split into several packages, so arranging
+  shipment could fail for ordinary orders. Update if you ship orders with this extension.
+- **Clearer label errors.** A label Shopee refuses is reported once instead of twice, and
+  the older label flow now shows Shopee's reason for each order.
+- **Import preview.** `shopee_products_import` warns when Shopee's category limits can't be
+  read, instead of skipping those checks silently.
+- After shipping, the tool no longer says orders are already PROCESSED: Shopee can take a
+  few minutes to update them.
+
 ## 0.3.2 — 2026-11-25
 
 ### Added
